@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "id": "example-terminal",
+  "label": "Example Terminal",
+  "driver": "terminal",
+  "program": "example-terminal",
+  "args": []
+}

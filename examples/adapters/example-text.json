@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "example-text",
+  "label": "Example Text",
+  "driver": "process",
+  "program": "example-text",
+  "args": ["--stdin"],
+  "input": "stdin_text",
+  "output": {"format": "text"}
+}

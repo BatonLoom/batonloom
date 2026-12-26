@@ -1,0 +1,64 @@
+name: Release
+
+# A version tag builds the files and prepares a draft. A person publishes it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: target/release/batonloom check --team
+      - name: Pack
+        run: |
+          dir="batonloom-$GITHUB_REF_NAME-${{ matrix.name }}"
+          mkdir -p "$dir" out
+          cp README.md LICENSE NOTICE "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/batonloom.exe "$dir/"
+            7z a "out/$dir.zip" "$dir"
+          else
+            cp target/release/batonloom "$dir/"
+            tar czf "out/$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum * > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" out/* --draft --prerelease --title "$GITHUB_REF_NAME" --notes "Checksums are in SHA256SUMS."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

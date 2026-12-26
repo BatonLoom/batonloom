@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove tokens, private paths, and private code from the text and screenshots.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what did you see?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BatonLoom version
+      description: Output of `batonloom --version`, or the commit
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and terminal
+      placeholder: Windows 11, Windows Terminal
+    validations:
+      required: true
+  - type: input
+    id: cli
+    attributes:
+      label: AI CLI and its version
+      placeholder: Codex CLI 0.180.0
+  - type: dropdown
+    id: demo
+    attributes:
+      label: Does it also happen in `batonloom demo --team`?
+      options:
+        - "Yes"
+        - "No"
+        - I did not try
+    validations:
+      required: true

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "id": "example-cli",
+  "label": "Example CLI",
+  "driver": "process",
+  "program": "example-cli",
+  "args": [
+    "run",
+    "--json",
+    {"option": "provider", "flag": "--provider"},
+    {"option": "model", "flag": "--model"},
+    {"option": "effort", "flag": "--reasoning"},
+    {"option": "style", "flag": "--style"}
+  ],
+  "options": [
+    {"id": "provider", "label": "Provider", "choices": ["local"]},
+    {"id": "model", "label": "Model", "choices": ["small", "large"]},
+    {"id": "effort", "label": "Reasoning", "choices": ["low", "high"]},
+    {"id": "style", "label": "Style", "choices": ["brief", "full"]}
+  ],
+  "input": "stdin_text",
+  "output": {
+    "format": "jsonl",
+    "event": "/type",
+    "map": {"token": "delta", "final": "result", "failed": "error"},
+    "text": "/data/text",
+    "session": "/data/id"
+  },
+  "resume": {"flag": "--resume"}
+}
