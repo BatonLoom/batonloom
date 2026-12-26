@@ -3034,13 +3034,14 @@ fn p202a_r1_1_model_stale_owner_error_does_not_stop_active_lease_renewal() {
 #[test]
 fn p202a_r1_2_transient_sqlite_lock_does_not_stop_background_lease_renewal() {
     let dir = TempDir::new("r1-sqlite-lock");
-    // TTL 20s, heartbeat 2s; daemon busy_timeout_ms is 5s.
-    // Hold BEGIN IMMEDIATE on live.db for up to 12s so at least one background task_renew fails
+    // TTL 60s, heartbeat 2s; daemon busy_timeout_ms is 5s. SQLite adds up the sleeps it asked
+    // for, not real time, so the timeout takes much longer where short sleeps overrun (macOS CI).
+    // Hold BEGIN IMMEDIATE on live.db for up to 40s so at least one background task_renew fails
     // with retryable STORAGE_UNAVAILABLE (verified via daemon status degraded == true),
-    // then ROLLBACK and wait 22s (> 20s TTL) to verify renewal resumed and kept the task running.
+    // then ROLLBACK and wait 62s (> 60s TTL) to verify renewal resumed and kept the task running.
     let mut daemon = DaemonChild::spawn(
         dir.path(),
-        &["--lease-ttl-ms", "20000", "--heartbeat-interval-ms", "2000"],
+        &["--lease-ttl-ms", "60000", "--heartbeat-interval-ms", "2000"],
     );
     let (run_id, lead_sid, w_sids) = daemon.create_run("cr", "p1", "lead", &["w1"]);
     let inv_l = daemon.issue_invite("il", "p1", &run_id, &lead_sid, false);
@@ -3079,13 +3080,13 @@ fn p202a_r1_2_transient_sqlite_lock_does_not_stop_background_lease_renewal() {
     let epoch = cl["epoch"].as_u64().unwrap();
     let rev = cl["revision"].as_u64().unwrap();
 
-    // Hold BEGIN IMMEDIATE until the error shows (> 5s busy_timeout, < 20s lease TTL) and prove at least
+    // Hold BEGIN IMMEDIATE until the error shows (> 5s busy_timeout, < 60s lease TTL) and prove at least
     // one background renewal hit a storage commit error (`degraded == true`).
     let mut observed_storage_error = false;
     {
         let conn = rusqlite::Connection::open(dir.path().join("live.db")).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        let lock_end = Instant::now() + Duration::from_secs(12);
+        let lock_end = Instant::now() + Duration::from_secs(40);
         while !observed_storage_error && Instant::now() < lock_end {
             if let Ok(st) = batonloom::ipc::run_daemon_status(dir.path())
                 && st["degraded"].as_bool() == Some(true)
@@ -3101,8 +3102,8 @@ fn p202a_r1_2_transient_sqlite_lock_does_not_stop_background_lease_renewal() {
         "at least one background task_renew must have failed with a storage error during the lock"
     );
 
-    // Wait 22s (> 20s TTL) AFTER releasing the lock; bridge MUST have resumed renewing!
-    thread::sleep(Duration::from_secs(22));
+    // Wait 62s (> 60s TTL) AFTER releasing the lock; bridge MUST have resumed renewing!
+    thread::sleep(Duration::from_secs(62));
     let insp = daemon.inspect_run("p1", &run_id);
     let tv = insp["tasks"]
         .as_array()
