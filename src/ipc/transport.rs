@@ -250,7 +250,7 @@ mod platform {
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetSecurityDescriptorOwner, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-        PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        PSID, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenOwner, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW,
@@ -355,39 +355,50 @@ mod platform {
     }
 
     fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>> {
+        token_sid_bytes(token, TokenUser)
+    }
+
+    /// The owner that new objects of this process get by default. For an elevated process it can
+    /// be the Administrators group instead of the user.
+    fn default_owner_sid_bytes() -> Result<Vec<u8>> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for the lifetime of the process.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error()).context("OpenProcessToken failed");
+        }
+        let token = OwnedHandle(token);
+        token_sid_bytes(token.raw(), TokenOwner)
+    }
+
+    /// `class` must be `TokenUser` or `TokenOwner`.
+    fn token_sid_bytes(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
         let mut needed: u32 = 0;
         // SAFETY: First call queries the required buffer size.
         unsafe {
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+            GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
         }
         if needed == 0 {
             return Err(io::Error::last_os_error())
                 .context("GetTokenInformation size query failed");
         }
         let mut buf = vec![0u8; needed as usize];
-        // SAFETY: `buf` has size `needed` and `TokenUser` writes a `TOKEN_USER` plus trailing SID.
+        // SAFETY: `buf` has size `needed` and the call writes the structure of `class` plus trailing SID.
         if unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
+            GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &mut needed)
         } == 0
         {
             return Err(io::Error::last_os_error()).context("GetTokenInformation failed");
         }
-        let tu = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-        let sid_len = unsafe { windows_sys::Win32::Security::GetLengthSid(tu.User.Sid) };
+        // SAFETY: Both structures start with the SID pointer; the buffer may be unaligned.
+        let sid: PSID = unsafe { buf.as_ptr().cast::<PSID>().read_unaligned() };
+        let sid_len = unsafe { windows_sys::Win32::Security::GetLengthSid(sid) };
         if sid_len == 0 {
             bail!("GetLengthSid returned 0");
         }
         let mut out = vec![0u8; sid_len as usize];
         // SAFETY: `out` has capacity `sid_len` returned by `GetLengthSid`.
-        if unsafe {
-            windows_sys::Win32::Security::CopySid(sid_len, out.as_mut_ptr().cast(), tu.User.Sid)
-        } == 0
+        if unsafe { windows_sys::Win32::Security::CopySid(sid_len, out.as_mut_ptr().cast(), sid) }
+            == 0
         {
             return Err(io::Error::last_os_error()).context("CopySid failed");
         }
@@ -471,7 +482,13 @@ mod platform {
         }
     }
     fn verify_handle_owner(handle: HANDLE, object_type: i32) -> Result<()> {
-        let expected_sid = current_user_sid_bytes()?;
+        if !handle_owner_is(handle, object_type, &current_user_sid_bytes()?)? {
+            bail!("object owner SID does not match current user");
+        }
+        Ok(())
+    }
+
+    fn handle_owner_is(handle: HANDLE, object_type: i32, sid: &[u8]) -> Result<bool> {
         let mut owner_sid: PSID = ptr::null_mut();
         let mut sd: *mut core::ffi::c_void = ptr::null_mut();
         // SAFETY: Queries owner SID from a valid kernel/file handle; `sd` is freed by `LocalFree`.
@@ -502,11 +519,7 @@ mod platform {
             bail!("object has no owner SID");
         }
         // SAFETY: Both pointers reference valid SIDs.
-        let equal = unsafe { EqualSid(owner_sid, expected_sid.as_ptr().cast_mut().cast()) } != 0;
-        if !equal {
-            bail!("object owner SID does not match current user");
-        }
-        Ok(())
+        Ok(unsafe { EqualSid(owner_sid, sid.as_ptr().cast_mut().cast()) } != 0)
     }
 
     /// A replaced file keeps its old owner, which can be the Administrators group.
@@ -591,6 +604,30 @@ mod platform {
         Ok(())
     }
 
+    /// Opens a real folder without following reparse points.
+    fn open_dir(path: &Path, extra_access: u32) -> Result<OwnedHandle> {
+        let wide = to_wide(path.as_os_str());
+        // SAFETY: `wide` is NUL-terminated; the returned handle is checked and then owned.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x0002_0000 | 0x0080 | extra_access, // READ_CONTROL | FILE_READ_ATTRIBUTES
+                0x0000_0007,                         // share read/write/delete
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("failed to inspect dir {}", path.display()));
+        }
+        let handle = OwnedHandle(h);
+        check_not_reparse_and_type(handle.raw(), true)?;
+        Ok(handle)
+    }
+
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
         let wide = to_wide(path.as_os_str());
         let sd = OwnerSecurityDesc::for_current_user(true)?;
@@ -604,24 +641,16 @@ mod platform {
                     .with_context(|| format!("failed to create private dir {}", path.display()));
             }
         }
-        // SAFETY: Open without following reparse points to verify type and owner SID.
-        let h = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                0x0002_0000 | 0x0080, // READ_CONTROL | FILE_READ_ATTRIBUTES
-                0x0000_0007,          // share read/write/delete
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("failed to inspect dir {}", path.display()));
+        let handle = open_dir(path, 0)?;
+        if !handle_owner_is(handle.raw(), SE_FILE_OBJECT, &current_user_sid_bytes()?)?
+            && handle_owner_is(handle.raw(), SE_FILE_OBJECT, &default_owner_sid_bytes()?)?
+        {
+            // This user made the folder with administrator rights.
+            let handle = open_dir(path, 0x0008_0000)?; // WRITE_OWNER
+            if handle_owner_is(handle.raw(), SE_FILE_OBJECT, &default_owner_sid_bytes()?)? {
+                set_owner_to_current_user(handle.raw())?;
+            }
         }
-        let handle = OwnedHandle(h);
-        check_not_reparse_and_type(handle.raw(), true)?;
         verify_handle_owner(handle.raw(), SE_FILE_OBJECT)?;
         Ok(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
     }
@@ -1196,15 +1225,67 @@ mod platform {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        fn new_dir(label: &str) -> PathBuf {
+            let name = format!("batonloom-owner-{label}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        }
+
+        fn owned_by(dir: &Path, sid: &[u8]) -> bool {
+            handle_owner_is(open_dir(dir, 0).unwrap().raw(), SE_FILE_OBJECT, sid).unwrap()
+        }
+
+        #[test]
+        fn a_folder_of_the_default_owner_goes_to_the_user() {
+            let dir = new_dir("default");
+            assert!(owned_by(&dir, &default_owner_sid_bytes().unwrap()));
+            ensure_private_dir(&dir).unwrap();
+            assert!(owned_by(&dir, &current_user_sid_bytes().unwrap()));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_folder_of_another_owner_is_refused_and_not_changed() {
+            let user = current_user_sid_bytes().unwrap();
+            let default = default_owner_sid_bytes().unwrap();
+            // SYSTEM is always foreign, Administrators only when it is not the default owner.
+            for (label, sid) in [("system", "*S-1-5-18"), ("admins", "*S-1-5-32-544")] {
+                let dir = new_dir(label);
+                let set = Command::new("icacls")
+                    .arg(&dir)
+                    .args(["/setowner", sid])
+                    .output()
+                    .unwrap();
+                if !set.status.success() {
+                    eprintln!("skipped {label}: setting this owner needs administrator rights");
+                } else if label == "system" || !owned_by(&dir, &default) {
+                    assert!(!owned_by(&dir, &user) && !owned_by(&dir, &default));
+                    let err = ensure_private_dir(&dir).unwrap_err().to_string();
+                    assert!(err.contains("owner SID does not match"), "{err}");
+                    assert!(!owned_by(&dir, &user));
+                }
+                fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
 }
 #[cfg(unix)]
 mod platform {
     use super::*;
+    use crate::ipc::crypto::sha256_hex;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{
         DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
     };
     use std::os::unix::io::AsRawFd;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     pub fn current_owner_id() -> Result<String> {
@@ -1213,11 +1294,12 @@ mod platform {
     }
 
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
-        if !path.exists() {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .with_context(|| format!("failed to create private dir {}", path.display()))?;
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(e) if !path.exists() => {
+                return Err(e)
+                    .with_context(|| format!("failed to create private dir {}", path.display()));
+            }
+            _ => {}
         }
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("failed to stat dir {}", path.display()))?;
@@ -1336,6 +1418,21 @@ mod platform {
         }
     }
 
+    /// The system limits a socket path to about 100 bytes. For a longer state folder the socket
+    /// goes to a private folder of the user in `/tmp`, and the endpoint file points there.
+    fn socket_path(state_dir: &Path, name: &str) -> Result<PathBuf> {
+        let sock = state_dir.join(name);
+        if SocketAddr::from_pathname(&sock).is_ok() {
+            return Ok(sock);
+        }
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let dir = ensure_private_dir(Path::new(&format!("/tmp/batonloom-{euid}")))?;
+        let state = fs::canonicalize(state_dir)?;
+        let id = &sha256_hex(state.as_os_str().as_bytes())[..24];
+        Ok(dir.join(format!("{id}-{name}")))
+    }
+
     pub struct PlatformListener {
         listener: UnixListener,
         socket_path: PathBuf,
@@ -1347,7 +1444,7 @@ mod platform {
             state_dir: &Path,
             unix_socket_name: &str,
         ) -> Result<(Self, &'static str, String)> {
-            let sock = state_dir.join(unix_socket_name);
+            let sock = socket_path(state_dir, unix_socket_name)?;
             if sock.exists() {
                 let meta = fs::symlink_metadata(&sock)?;
                 let euid = unsafe { libc::geteuid() };
@@ -1478,6 +1575,29 @@ mod platform {
 
         fn flush(&mut self) -> io::Result<()> {
             self.stream.flush()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_long_state_folder_still_gets_a_working_socket() {
+            let root = std::env::temp_dir().join(format!("batonloom-sock-{}", std::process::id()));
+            let state = root.join("x".repeat(120));
+            fs::create_dir_all(&state).unwrap();
+            let (first, _, name) = PlatformListener::bind_inner(&state, "daemon.sock").unwrap();
+            assert!(!Path::new(&name).starts_with(&root));
+            UnixStream::connect(&name).unwrap();
+            assert!(PlatformListener::bind_inner(&state, "daemon.sock").is_err());
+
+            drop(first);
+            let (second, _, again) = PlatformListener::bind_inner(&state, "daemon.sock").unwrap();
+            assert_eq!(name, again);
+            second.signal_shutdown();
+            assert!(!Path::new(&name).exists());
+            fs::remove_dir_all(&root).unwrap();
         }
     }
 }

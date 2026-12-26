@@ -1,7 +1,8 @@
 use batonloom::runtime::{CODEX_ID, DEEPSEEK_ID, DemoRuntime, DemoRuntimeOptions};
 use batonloom::tui::chat::{Chat, draw::Look, handle};
+use batonloom::tui::state::TurnInfo;
 use batonloom::tui::{AppState, UiAction};
-use batonloom_core::{Clock, ManualClock, SessionId};
+use batonloom_core::{Clock, ManualClock, SessionId, SessionStatus};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rusqlite::Connection;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -229,4 +230,32 @@ fn a_name_stays_with_its_agent_when_the_list_changes() {
         };
         assert_eq!(screen.enter(&mut ui, &format!("@{to} hi")), wanted);
     }
+}
+
+#[test]
+fn escape_stops_a_turn_that_is_still_starting() {
+    let (_rt, mut ui, _) = demo();
+    ui.work_mode = true;
+    ui.sessions.truncate(1);
+    let id = ui.sessions[0].id.clone();
+    ui.selected_chat = id.clone();
+    let mut screen = Screen::new(100, 30);
+    for (turn, created) in [("a", 2), ("b", 1)] {
+        let info = TurnInfo {
+            session_id: id.clone(),
+            state: "queued".to_owned(),
+            created,
+        };
+        ui.turns.insert(turn.to_owned(), info);
+    }
+    let stop = |turn: &str| UiAction::CancelTurn {
+        session_id: id.as_str().to_owned(),
+        turn_id: turn.to_owned(),
+    };
+    ui.sessions[0].status = SessionStatus::Idle;
+    assert_eq!(screen.key(&mut ui, KeyCode::Esc), UiAction::None);
+    ui.sessions[0].status = SessionStatus::Working;
+    assert_eq!(screen.key(&mut ui, KeyCode::Esc), stop("b"));
+    ui.turns.get_mut("a").unwrap().state = "may_have_been_sent".to_owned();
+    assert_eq!(screen.key(&mut ui, KeyCode::Esc), stop("a"));
 }

@@ -77,6 +77,12 @@ impl Paint {
         }
     }
 
+    /// The mascot and the name. Everything else keeps the accent color.
+    pub fn brand(self) -> Style {
+        self.shade((0x00ff_6029, 202), (0x00ce_400a, 166))
+            .map_or_else(Style::default, |c| Style::default().fg(c))
+    }
+
     pub fn ok(self) -> Style {
         self.colored(Color::Green)
     }
@@ -103,17 +109,22 @@ impl Paint {
     }
 
     /// Exact shades where the terminal has them, else the nearest of its 256 colors.
-    fn tint(self, dark: (u32, u8), light: (u32, u8)) -> Style {
+    fn shade(self, dark: (u32, u8), light: (u32, u8)) -> Option<Color> {
         let (exact, near) = match self.look {
             Look::ColorDark => dark,
             Look::ColorLight => light,
-            _ => return Style::default(),
+            _ => return None,
         };
-        Style::default().bg(if self.exact {
+        Some(if self.exact {
             Color::from_u32(exact)
         } else {
             Color::Indexed(near)
         })
+    }
+
+    fn tint(self, dark: (u32, u8), light: (u32, u8)) -> Style {
+        self.shade(dark, light)
+            .map_or_else(Style::default, |c| Style::default().bg(c))
     }
 
     pub fn added(self) -> Style {
@@ -304,11 +315,8 @@ pub fn shorten(text: &str, width: usize) -> String {
     out
 }
 
-const LOGO: [(&str, &str); 3] = [
-    ("╔╗ ╔═╗╔╦╗╔═╗╔╗╔", "  ╦  ╔═╗╔═╗╔╦╗"),
-    ("╠╩╗╠═╣ ║ ║ ║║║║", "  ║  ║ ║║ ║║║║"),
-    ("╚═╝╩ ╩ ╩ ╚═╝╝╚╝", "  ╩═╝╚═╝╚═╝╩ ╩"),
-];
+/// Bobbin, the mascot: a box with a split lid and two eyes.
+const BOBBIN: [&str; 3] = ["▄▄▄ ▄▄▄▄", "█ ██ ███", "▀▀▀▀▀▀▀▀"];
 
 /// Solid blocks in the letter color, the outline around them as a dim shadow.
 fn letters(text: &str, color: Style, p: Paint, row: &mut Vec<Span<'static>>) {
@@ -320,27 +328,6 @@ fn letters(text: &str, color: Style, p: Paint, row: &mut Vec<Span<'static>>) {
         row.push(Span::styled(rest[..end].to_owned(), style));
         rest = &rest[end..];
     }
-}
-
-fn big_logo(about: &[(String, Style); 3], p: Paint, width: usize, big: usize) -> Vec<Row> {
-    let mut rows: Vec<Row> = BIG_LOGO
-        .iter()
-        .map(|(baton, loom)| {
-            let mut row = vec![Span::raw(" ")];
-            letters(baton, p.accent(), p, &mut row);
-            letters(loom, Style::default(), p, &mut row);
-            Line::from(row)
-        })
-        .collect();
-    rows.push(Line::styled(format!(" {}", "░".repeat(big - 1)), p.dim()));
-    rows.push(Line::default());
-    rows.extend(about.iter().map(|(text, style)| {
-        Line::styled(
-            format!("  {}", shorten(text, width.saturating_sub(2))),
-            *style,
-        )
-    }));
-    rows
 }
 
 const BIG_LOGO: [(&str, &str); 6] = [
@@ -370,21 +357,22 @@ const BIG_LOGO: [(&str, &str); 6] = [
     ),
 ];
 
-/// The name in block letters with their shadow and three facts below. A medium window gets
-/// small letters, a narrow or ASCII one gets text.
+/// Bobbin next to three facts, under the name in block letters if they fit. A very narrow or
+/// ASCII window gets only text.
 pub fn logo(about: &[(String, Style); 3], p: Paint, width: usize) -> Vec<Row> {
-    let big = BIG_LOGO[0].0.width() + BIG_LOGO[0].1.width();
-    if !p.ascii && width > big + 2 {
-        return big_logo(about, p, width, big);
-    }
-    let large = 4 + LOGO[0].0.width() + LOGO[0].1.width();
-    let room = width.saturating_sub(large);
-    if p.ascii || about.iter().any(|(t, _)| t.width() > room) && room < 30 {
-        let mut rows = vec![Line::from(vec![
-            Span::styled("baton", p.bold().patch(p.accent())),
+    let name = || {
+        [
+            Span::styled("baton", p.bold().patch(p.brand())),
             Span::styled("loom ", p.bold()),
-            Span::styled(shorten(&about[0].0, width.saturating_sub(10)), about[0].1),
-        ])];
+        ]
+    };
+    if p.ascii || width < 34 {
+        let mut first = name().to_vec();
+        first.push(Span::styled(
+            shorten(&about[0].0, width.saturating_sub(10)),
+            about[0].1,
+        ));
+        let mut rows = vec![Line::from(first)];
         rows.extend(
             about[1..]
                 .iter()
@@ -392,17 +380,34 @@ pub fn logo(about: &[(String, Style); 3], p: Paint, width: usize) -> Vec<Row> {
         );
         return rows;
     }
-    LOGO.iter()
-        .zip(about)
-        .map(|((baton, loom), (text, style))| {
-            Line::from(vec![
-                Span::styled(*baton, p.bold().patch(p.accent())),
-                Span::styled(*loom, p.bold()),
-                Span::raw("    "),
-                Span::styled(shorten(text, room), *style),
-            ])
-        })
-        .collect()
+    let big = BIG_LOGO[0].0.width() + BIG_LOGO[0].1.width();
+    let large = width > big + 2;
+    let mut rows: Vec<Row> = Vec::new();
+    if large {
+        rows.extend(BIG_LOGO.iter().map(|(baton, loom)| {
+            let mut row = vec![Span::raw(" ")];
+            letters(baton, p.brand(), p, &mut row);
+            letters(loom, Style::default(), p, &mut row);
+            Line::from(row)
+        }));
+        rows.push(Line::styled(format!(" {}", "░".repeat(big - 1)), p.dim()));
+        rows.push(Line::default());
+    }
+    for (i, (face, (text, style))) in BOBBIN.iter().zip(about).enumerate() {
+        let mut row = vec![
+            Span::raw("  "),
+            Span::styled(*face, p.brand()),
+            Span::raw("   "),
+        ];
+        let mut room = width - 13;
+        if i == 0 && !large {
+            row.extend(name());
+            room -= 10;
+        }
+        row.push(Span::styled(shorten(text, room), *style));
+        rows.push(Line::from(row));
+    }
+    rows
 }
 
 pub fn plain(text: &str, style: Style, indent: &'static str, width: usize) -> Vec<Row> {
@@ -646,6 +651,36 @@ mod tests {
             ["日本", "語日", "本"]
         );
         assert_eq!(text(&plain("a\n\nb", P.dim(), "", 5)), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn logo_fits_every_width_and_keeps_its_fallbacks() {
+        let about = [
+            ("0.1.0".to_owned(), P.dim()),
+            ("/a/rather/long/folder/".repeat(8), P.dim()),
+            ("No agents yet. Type /new to add one.".to_owned(), P.bold()),
+        ];
+        let ascii = Paint { ascii: true, ..P };
+        for width in 16..130 {
+            for p in [P, ascii] {
+                let rows = logo(&about, p, width);
+                assert!(rows.iter().all(|r| r.width() <= width), "width {width}");
+                assert!(text(&rows).concat().contains("0."), "width {width}");
+            }
+            assert!(text(&logo(&about, ascii, width))[0].is_ascii());
+        }
+        assert_eq!(logo(&about, P, 100).len(), 11);
+        let small = logo(&about, P, 60);
+        assert_eq!(text(&small)[0], "  ▄▄▄ ▄▄▄▄   batonloom 0.1.0");
+        assert_eq!(small[0].spans[1].style.fg, Some(Color::Indexed(202)));
+        for look in [Look::Minimal, Look::NoColor] {
+            let rows = logo(&about, Paint { look, ..P }, 100);
+            assert!(
+                rows.iter()
+                    .flat_map(|r| &r.spans)
+                    .all(|s| s.style.fg.is_none())
+            );
+        }
     }
 
     #[test]

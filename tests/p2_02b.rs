@@ -45,6 +45,7 @@ impl Drop for TempDir {
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(args)
         .current_dir(dir)
         .output()
@@ -3467,7 +3468,10 @@ fn r3_special_paths_keep_baseline_and_block_removal() {
             .unwrap()
             .success()
     );
-    let _socket = UnixListener::bind(wt.join("pipe")).unwrap();
+    // Bound under a short path first: a socket path has a length limit.
+    let short = PathBuf::from(format!("/tmp/batonloom-pipe-{}", std::process::id()));
+    let _socket = UnixListener::bind(&short).unwrap();
+    fs::rename(&short, wt.join("pipe")).unwrap();
     fs::write(wt.join("rest.txt"), "work\n").unwrap();
     let c = gitwork::capture_snapshot_objects(&id, "x", 1, &state, None).unwrap();
     let delta = gitwork::analyze_worktree_changes(&id, &c.tree_oid, &state, None).unwrap();

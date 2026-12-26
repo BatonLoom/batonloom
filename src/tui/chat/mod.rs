@@ -559,11 +559,22 @@ impl Chat {
     }
 
     fn stop_turn(&mut self, ui: &mut AppState) -> UiAction {
+        // A working agent whose turn is not sent yet is starting its oldest waiting turn.
         let running = |sid: &SessionId| {
+            let starting = ui
+                .sessions
+                .iter()
+                .any(|s| &s.id == sid && s.status == SessionStatus::Working);
             ui.turns
                 .iter()
-                .find(|(_, t)| &t.session_id == sid && t.state == "may_have_been_sent")
-                .map(|(id, t)| (id.clone(), t.session_id.clone()))
+                .filter(|(_, t)| &t.session_id == sid)
+                .filter_map(|(id, t)| match t.state.as_str() {
+                    "may_have_been_sent" => Some((0, t.created, id)),
+                    "prepared" | "queued" if starting => Some((1, t.created, id)),
+                    _ => None,
+                })
+                .min()
+                .map(|(_, _, id)| (id.clone(), sid.clone()))
         };
         // The current agent first, then any other one that is working.
         let turn =
