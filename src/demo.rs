@@ -34,6 +34,8 @@ struct Tools {
     to: ChildStdin,
     from: BufReader<ChildStdout>,
     id: u64,
+    /// Keeps request IDs unique. Windows soon gives the process ID to another agent.
+    nonce: u128,
 }
 
 impl Tools {
@@ -57,6 +59,9 @@ impl Tools {
             to,
             from,
             id: 0,
+            nonce: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
         };
         tools.rpc(
             "initialize",
@@ -79,7 +84,7 @@ impl Tools {
 
     fn call(&mut self, tool: &str, mut args: Value) -> Result<Value> {
         if !matches!(args["action"].as_str(), Some("wait" | "get" | "list")) {
-            args["request_id"] = json!(format!("demo-{}-{}", std::process::id(), self.id));
+            args["request_id"] = json!(format!("demo-{}-{}", self.nonce, self.id));
         }
         let reply = self.rpc("tools/call", json!({ "name": tool, "arguments": args }))?;
         if reply["result"]["isError"] != false {
@@ -509,11 +514,30 @@ impl TeamDemo {
             if wanted.contains(&state) {
                 return Ok(());
             }
-            wait(
-                deadline,
-                &format!("the task is '{state}', expected {wanted:?}"),
-            )?;
+            let what = format!("the task is '{state}', expected {wanted:?}");
+            if wait(deadline, "").is_err() {
+                bail!("{what}{}", self.last_replies());
+            }
         }
+    }
+
+    /// The last turn of every session, so a failed check says what the agents did.
+    fn last_replies(&mut self) -> String {
+        let mut out = String::new();
+        for (name, id) in ["Planner", "Builder", "Finisher"]
+            .iter()
+            .zip(self.sessions.clone())
+        {
+            let turns = self.turns(&id).unwrap_or_default();
+            let Some(turn) = turns.last() else { continue };
+            let reply = self.op.call(
+                "get_turn_text",
+                json!({ "session_id": id, "turn_id": turn["turn_id"] }),
+            );
+            let reply = reply.map_or_else(|e| e.to_string(), |r| r.to_string());
+            out.push_str(&format!("\n{name}: {} {reply}", turn["state"]));
+        }
+        out
     }
 
     fn turns(&mut self, session: &str) -> Result<Vec<Value>> {
