@@ -2617,10 +2617,7 @@ impl SessionManager {
                     return Ok(None);
                 };
                 if matches!(t.state, TurnState::Queued | TurnState::Prepared) {
-                    t.state = TurnState::Cancelled;
-                    t.updated_at_utc_ms = now.utc_ms;
-                    store::update_managed_turn_on_conn(&tx, &t)
-                        .map_err(|e| CoordError::storage_unavailable(e.to_string()))?;
+                    cancel_before_spawn(&tx, &mut t, now.utc_ms)?;
                     let ev = store::append_managed_event_on_conn(
                         &tx,
                         Some(&t.session_id),
@@ -2714,10 +2711,7 @@ impl SessionManager {
                 return Ok(None);
             };
             if matches!(t.state, TurnState::Queued | TurnState::Prepared) {
-                t.state = TurnState::Cancelled;
-                t.updated_at_utc_ms = now.utc_ms;
-                store::update_managed_turn_on_conn(&tx, &t)
-                    .map_err(|e| CoordError::storage_unavailable(e.to_string()))?;
+                cancel_before_spawn(&tx, &mut t, now.utc_ms)?;
                 let ev = store::append_managed_event_on_conn(
                     &tx,
                     Some(&t.session_id),
@@ -3370,6 +3364,24 @@ fn capture_snapshot_impl(
         "excluded_truncated": capture.excluded_truncated || excluded_count > 100,
         "process_tree_confirmed": true,
     }))
+}
+
+/// A prepared turn owns the running state until it is sent or cancelled.
+/// Queued turns do not own it, and cancelling them must leave other work alone.
+fn cancel_before_spawn(
+    tx: &rusqlite::Transaction<'_>,
+    turn: &mut store::ManagedTurnRecord,
+    now: i64,
+) -> Result<(), CoordError> {
+    if turn.state == TurnState::Prepared {
+        tx.execute("UPDATE managed_sessions SET status='idle', updated_at_utc_ms=?1 WHERE session_id=?2 AND status='running'",
+            rusqlite::params![now,turn.session_id]).map_err(|e|CoordError::storage_unavailable(e.to_string()))?;
+    }
+    turn.state = TurnState::Cancelled;
+    turn.updated_at_utc_ms = now;
+    turn.process_tree_confirmed = true;
+    store::update_managed_turn_on_conn(tx, turn)
+        .map_err(|e| CoordError::storage_unavailable(e.to_string()))
 }
 
 fn run_session_worker(inner: Arc<Inner>, session_id: String) {
@@ -4341,10 +4353,7 @@ fn execute_one_turn_inner(
             .map_err(|e| CoordError::storage_unavailable(e.to_string()))?
             .is_some_and(|s| s.status == "stopped");
         if stopped_in_db || cancel_tx_check.load(Ordering::SeqCst) {
-            t.state = TurnState::Cancelled;
-            t.updated_at_utc_ms = now.utc_ms;
-            store::update_managed_turn_on_conn(&tx, &t)
-                .map_err(|e| CoordError::storage_unavailable(e.to_string()))?;
+            cancel_before_spawn(&tx, &mut t, now.utc_ms)?;
             let ev = store::append_managed_event_on_conn(
                 &tx,
                 Some(&sid_s2),

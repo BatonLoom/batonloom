@@ -3529,6 +3529,16 @@ fn cr3_2_cancel_and_stop_races_never_overwrite_cancelled_with_failed_or_spawn() 
             "hook={target_hook} must remain Cancelled, got {:?}",
             final_turn.state
         );
+        let after = mgr
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id == sess.session_id)
+            .unwrap();
+        assert_eq!(
+            after.status, "idle",
+            "hook={target_hook}: cancelled leader cannot keep the team waiting"
+        );
         assert_eq!(
             mgr.spawn_count(),
             0,
