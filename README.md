@@ -22,7 +22,9 @@ BatonLoom puts the AI CLIs you already use into one chat. Give one agent a goal 
 
 ### Installation
 
-There are no ready-made downloads yet. Build it with a current stable [Rust toolchain](https://rustup.rs) and a C compiler:
+Check [Releases](https://github.com/BatonLoom/batonloom/releases) for binaries. Once a build is published, use the [one-command installers](docs/releases.md#installation-after-the-first-public-build) for Windows x64, Linux x64 or macOS Apple Silicon.
+
+To build from source, use a current stable [Rust toolchain](https://rustup.rs) and a C compiler:
 
 ```bash
 cargo install --locked --git https://github.com/BatonLoom/batonloom batonloom

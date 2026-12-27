@@ -17,7 +17,7 @@ BatonLoom собирает в одном чате AI CLI, которыми вы 
 
 ### Установка
 
-Готовых файлов для скачивания пока нет. Для сборки нужны актуальный стабильный [Rust](https://rustup.rs) и компилятор C:
+После публикации первой сборки можно будет [установить BatonLoom одной командой](docs/releases.md#installation-after-the-first-public-build) или скачать файлы из [Releases](https://github.com/BatonLoom/batonloom/releases). Для сборки из исходников нужны актуальный стабильный [Rust](https://rustup.rs) и компилятор C:
 
 ```bash
 cargo install --locked --git https://github.com/BatonLoom/batonloom batonloom

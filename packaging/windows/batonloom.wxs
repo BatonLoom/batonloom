@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="BatonLoom" Manufacturer="BatonLoom" Language="1033"
+           Version="$(var.Version)" UpgradeCode="038E5D0C-3787-4685-8343-336640B57279">
+    <Package InstallerVersion="500" InstallScope="perUser" InstallPrivileges="limited"
+             Compressed="yes" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer BatonLoom build is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/BatonLoom/batonloom" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="BatonLoom CLI">
+          <Component Id="Cli" Guid="B72CDF95-0939-4EA9-AB26-8BB764DFB948" Win64="yes">
+            <RegistryValue Root="HKCU" Key="Software\BatonLoom\Installer"
+                           Name="Version" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+            <File Id="CliExe" Name="batonloom.exe" Source="$(var.Binary)" />
+            <File Id="License" Source="LICENSE" />
+            <File Id="Notice" Source="NOTICE" />
+            <Environment Id="UserPath" Name="PATH" Action="set" Part="last"
+                         Value="[INSTALLDIR]" Permanent="no" System="no" />
+            <RemoveFolder Id="InstallFolder" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="BatonLoom" Title="BatonLoom CLI" Level="1">
+      <ComponentRef Id="Cli" />
+    </Feature>
+  </Product>
+</Wix>
