@@ -58,7 +58,7 @@ const fn cmd(name: &'static str, hint: &'static str, demo: bool) -> Command {
 pub const COMMANDS: &[Command] = &[
     cmd(
         "/new",
-        "Add an agent: Codex, Antigravity, or your own CLI",
+        "Add another agent, even from the same CLI: /new @codex",
         false,
     ),
     cmd("/agents", "Choose who gets your messages", true),
@@ -84,7 +84,12 @@ pub const COMMANDS: &[Command] = &[
     cmd("/import", "Add your own CLI from a manifest file", false),
     cmd("/remove", "Stop this agent for good", false),
     cmd("/retry", "Save messages again after a storage error", true),
-    cmd("/settings", "Appearance and mouse", true),
+    cmd("/settings", "Agent settings, appearance and mouse", true),
+    cmd(
+        "/label",
+        "Local nickname, e.g. /label @codex-2 Backend",
+        false,
+    ),
     cmd("/help", "Show commands and keys", true),
     cmd("/shutdown", "Stop the background daemon", false),
     cmd("/quit", "Close BatonLoom. Also: /exit", true),
@@ -95,6 +100,8 @@ pub struct Settings {
     pub look: Option<Look>,
     #[serde(default)]
     pub mouse_always: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +142,7 @@ pub struct Step {
 }
 
 pub struct Chat {
+    label_target: Option<SessionId>,
     /// The background daemon runs on after the chat closes.
     pub keep_daemon: bool,
     settings: Settings,
@@ -188,6 +196,7 @@ impl Chat {
             settings.look = fixed;
         }
         Self {
+            label_target: None,
             paint: Paint {
                 look: settings.look.unwrap_or_default(),
                 ascii,
@@ -412,6 +421,16 @@ impl Chat {
             KeyCode::Down if menu > 0 => {
                 self.selected = (self.selected.min(menu - 1) + 1) % menu;
             }
+            KeyCode::Enter
+                if menu > 0
+                    && !newline(key)
+                    && self.selected == 0
+                    && inline_mention(ui).is_some_and(|n| find_agent(ui, n).is_some())
+                    && self.page == Page::Chat
+                    && !self.request_open(ui) =>
+            {
+                return self.submit(ui);
+            }
             KeyCode::Enter if menu > 0 && !newline(key) => return self.activate(ui),
             KeyCode::Char(' ') if self.page != Page::Chat && menu > 0 => return self.activate(ui),
             KeyCode::Esc if self.page != Page::Chat => self.close(ui),
@@ -419,7 +438,7 @@ impl Chat {
             KeyCode::Tab if menu > 0 => self.complete(ui),
             KeyCode::Tab => next_agent(ui),
             KeyCode::Esc if menu > 0 => {
-                draft(ui).take();
+                clear_completion(ui);
             }
             KeyCode::Esc => return self.stop_turn(ui),
             KeyCode::Char('d') if ctrl && draft(ui).text.is_empty() => {
@@ -482,9 +501,8 @@ impl Chat {
         };
         if let Some(item) = menu.items.get(self.selected.min(menu.items.len() - 1)) {
             let text = format!("{} ", item.label);
-            let d = draft(ui);
-            d.take();
-            d.push_str(&text);
+            clear_completion(ui);
+            draft(ui).push_str(&text);
         }
     }
 
@@ -511,10 +529,11 @@ impl Chat {
         }
         let mut body = text.as_str();
         if let Some((name, rest)) = text
+            .trim_start()
             .strip_prefix('@')
             .and_then(|t| t.split_once(char::is_whitespace))
         {
-            let Some(id) = find_agent(ui, name) else {
+            let Some(id) = find_agent(ui, name.trim_end_matches([',', ':'])) else {
                 self.note = format!("There is no agent @{name}. Type @ to see all agents.");
                 return UiAction::None;
             };
@@ -539,11 +558,41 @@ impl Chat {
             return UiAction::None;
         }
         self.note.clear();
-        if ui.work_mode && !ui.team_running {
-            let named = named_agents(ui, &target, &body);
+        if ui.work_mode {
+            let mentions = explicit_agents(&body);
+            let mut named = Vec::new();
+            for name in &mentions {
+                let Some(id) = find_agent(ui, name) else {
+                    draft(ui).push_str(&body);
+                    self.note = format!(
+                        "No active agent @{name}. Type /agents to check names. Nothing sent."
+                    );
+                    return UiAction::None;
+                };
+                if id != target && !named.contains(&id) {
+                    named.push(id);
+                }
+            }
+            if mentions.is_empty() {
+                named = named_agents(ui, &target, &body);
+            }
+            if ui.team_running && !named.is_empty() {
+                if mentions.is_empty() {
+                    return self.send(target, body);
+                }
+                draft(ui).push_str(&body);
+                self.note =
+                    "A team is already running. Wait for it to finish. Nothing sent.".into();
+                return UiAction::None;
+            }
             if run_view::together(ui, &target, &named, &body) {
                 self.unsent = body;
                 self.open(Page::Together);
+                return UiAction::None;
+            }
+            if !named.is_empty() && !mentions.is_empty() {
+                draft(ui).push_str(&body);
+                self.note = "Nothing sent. Use available agents in the same Git project with separate worktrees and a goal of up to 2,000 characters.".into();
                 return UiAction::None;
             }
             if let Some(hint) = other_agent_hint(ui, &target, &body) {
@@ -591,6 +640,57 @@ impl Chat {
         }
     }
 
+    fn edit_model(&mut self, ui: &mut AppState, id: &SessionId) -> UiAction {
+        let Some(kind) = ui
+            .sessions
+            .iter()
+            .find(|s| s.id == *id && crate::adapters::info::supported(&s.client_kind))
+            .and_then(|s| {
+                ui.agent_kinds
+                    .iter()
+                    .position(|k| k.adapter_id == s.client_kind)
+            })
+        else {
+            self.note = "Choose a managed Codex or Antigravity agent.".into();
+            return UiAction::None;
+        };
+        ui.new_agent = crate::tui::state::NewAgent {
+            kind,
+            editing: Some((id.as_str().to_owned(), String::new(), 0)),
+            ..Default::default()
+        };
+        self.wait = Wait::Allow;
+        UiAction::AllowNewAgent
+    }
+
+    fn begin_label(&mut self, id: SessionId) {
+        self.text = DraftBuffer::default();
+        if let Some(old) = self.settings.labels.get(id.as_str()) {
+            self.text.push_str(old);
+        }
+        self.label_target = Some(id);
+        self.open(Page::Label);
+    }
+
+    fn save_label(&mut self, id: &SessionId, raw: &str) {
+        let label = crate::adapters::sanitize_terminal_text(raw)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if label.chars().count() > 32 {
+            self.note = "Use up to 32 characters for a label.".into();
+            return;
+        }
+        if label.is_empty() {
+            self.settings.labels.remove(id.as_str());
+        } else {
+            self.settings.labels.insert(id.as_str().to_owned(), label);
+        }
+        self.label_target = None;
+        self.open(Page::Chat);
+        self.save_settings();
+    }
+
     fn command(&mut self, ui: &mut AppState, name: &str, arg: &str) -> UiAction {
         self.note.clear();
         self.selected = 0;
@@ -600,6 +700,33 @@ impl Chat {
                 return UiAction::Quit;
             }
             "/help" => self.help(ui),
+            "/label" => {
+                let (id, label) = if let Some(named) = arg.strip_prefix('@') {
+                    let (name, label) =
+                        named.split_once(char::is_whitespace).unwrap_or((named, ""));
+                    let Some(id) = find_agent(ui, name) else {
+                        self.note = "Unknown agent. Type /agents to see active names.".into();
+                        return UiAction::None;
+                    };
+                    (id, label)
+                } else {
+                    (ui.selected_chat.clone(), arg)
+                };
+                if !ui.sessions.iter().any(|s| s.id == id && !stopped(ui, &id)) {
+                    self.note = "Select an active agent first.".into();
+                } else if label.is_empty() {
+                    self.begin_label(id);
+                } else {
+                    self.save_label(&id, label);
+                }
+            }
+            "/settings" if !arg.is_empty() && ui.work_mode => {
+                let Some(id) = find_agent(ui, arg.trim_start_matches('@')) else {
+                    self.note = "Choose an active agent from /agents.".into();
+                    return UiAction::None;
+                };
+                return self.edit_model(ui, &id);
+            }
             "/settings" => self.open(Page::Settings),
             "/agents" => self.open(Page::Agents),
             "/sessions" => {
@@ -610,6 +737,21 @@ impl Chat {
                 }
             }
             "/new" => {
+                if !arg.is_empty() {
+                    let source = find_agent(ui, arg.trim_start_matches('@'));
+                    let cli = ui
+                        .sessions
+                        .iter()
+                        .find(|s| Some(&s.id) == source.as_ref())
+                        .map(|s| s.client_kind.as_str())
+                        .unwrap_or(arg);
+                    if let Some(n) = ui.agent_kinds.iter().position(|k| k.adapter_id == cli) {
+                        self.choose_cli(ui, n);
+                    } else {
+                        self.note = "Unknown CLI or agent. Type /new to choose a CLI.".into();
+                    }
+                    return UiAction::None;
+                }
                 ui.new_agent = Default::default();
                 self.open(Page::NewKind);
             }
@@ -846,6 +988,15 @@ impl Chat {
             }
             Wait::Add => {
                 if ui.new_agent.error.is_empty() {
+                    if let Some((sid, _, _)) = &ui.new_agent.editing {
+                        let name = handle(ui, &SessionId::new(sid.as_str()));
+                        self.open(Page::Chat);
+                        self.say(&format!(
+                            "Saved settings for @{name}. They apply on its next turn."
+                        ));
+                        ui.new_agent = Default::default();
+                        return;
+                    }
                     if let Some(id) = ui.sessions.last().map(|s| s.id.clone())
                         && !ui.new_agent.session_id.is_empty()
                     {
@@ -1439,7 +1590,24 @@ impl Chat {
         lines.push(Line::default());
         let mut parts = Vec::new();
         if known {
-            parts.push(format!("to {who}"));
+            let target = ui
+                .drafts
+                .get(&ui.selected_chat)
+                .map_or("", |d| d.text.as_str())
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .and_then(|(name, _)| name.strip_prefix('@'))
+                .and_then(|name| find_agent(ui, name.trim_end_matches([',', ':'])))
+                .unwrap_or_else(|| ui.selected_chat.clone());
+            let recipient = handle(ui, &target);
+            parts.push(format!("to {recipient}"));
+            if ui.work_mode {
+                let details = self.agent_details(ui, &target, true).join(p.dot());
+                let room = width.saturating_sub(recipient.len() + 42);
+                if !details.is_empty() && room > 8 {
+                    parts.push(draw::shorten(&details, room));
+                }
+            }
         }
         let waiting = ui.approval_view.items.len();
         if waiting > 0 {
@@ -1520,6 +1688,27 @@ struct Piece {
     text: String,
     label: String,
     failed: Option<String>,
+}
+
+/// Complete only the final token, preserving the leader and the rest of the message.
+fn inline_mention(ui: &AppState) -> Option<&str> {
+    let d = ui.drafts.get(&ui.selected_chat)?;
+    if !ui.work_mode || d.cursor_byte != d.text.len() {
+        return None;
+    }
+    let (_, word) = d.text.rsplit_once(char::is_whitespace)?;
+    word.strip_prefix('@')
+}
+
+fn clear_completion(ui: &mut AppState) {
+    if let Some(name) = inline_mention(ui) {
+        let len = name.len() + 1;
+        let d = draft(ui);
+        d.cursor_byte -= len;
+        d.text.truncate(d.cursor_byte);
+    } else {
+        draft(ui).take();
+    }
 }
 
 fn draft(ui: &mut AppState) -> &mut DraftBuffer {
@@ -1719,6 +1908,22 @@ pub fn handles(ui: &AppState) -> Vec<(SessionId, String)> {
 pub fn pin_names(ui: &mut AppState) {
     let names = handles(ui);
     ui.names.extend(names);
+}
+
+/// Explicit addresses take precedence over incidental CLI names. Ignore email addresses.
+fn explicit_agents(text: &str) -> Vec<&str> {
+    text.match_indices('@')
+        .filter_map(|(at, _)| {
+            if at != 0 && !text[..at].ends_with(char::is_whitespace) {
+                return None;
+            }
+            let name = text[at + 1..]
+                .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .next()?
+                .trim_end_matches('.');
+            (!name.is_empty() && !name.contains('.')).then_some(name)
+        })
+        .collect()
 }
 
 /// Other agents that a message names.

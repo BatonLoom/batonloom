@@ -245,6 +245,9 @@ pub fn apply_snapshot_with_meta(ui: &mut AppState, snap: &Value, meta: &mut Snap
             ui.session_meta.insert(
                 sid.clone(),
                 SessionDisplayMeta {
+                    effort: s["metadata"]["options"]["effort"]
+                        .as_str()
+                        .map(str::to_owned),
                     requested_model: s
                         .get("requested_model")
                         .and_then(Value::as_str)
@@ -1330,8 +1333,13 @@ impl WorkController {
             }
         }
         let view = &ui.run_view;
+        let handles: BTreeMap<_, _> = crate::tui::chat::handles(ui)
+            .into_iter()
+            .filter(|(sid, _)| ids.iter().any(|id| id == sid.as_str()))
+            .map(|(sid, name)| (sid.as_str().to_owned(), name))
+            .collect();
         let params = json!({
-            "goal": view.goal, "session_ids": ids,
+            "handles": handles, "goal": view.goal, "session_ids": ids,
             "leader_session_id": leader.session_id, "start": true,
         });
         match self.call_rpc(ui, "start_team_run", params) {
@@ -1416,6 +1424,18 @@ impl WorkController {
     }
 
     fn allow_new_agent(&mut self, ui: &mut AppState) -> Result<()> {
+        if let Some((sid, _, _)) = ui.new_agent.editing.clone() {
+            let v = self.call_rpc(ui, "session_settings", json!({"session_id":sid}))?;
+            let a = &mut ui.new_agent;
+            a.info = Some(serde_json::from_value(v["info"].clone())?);
+            a.options = serde_json::from_value(v["options"].clone())?;
+            a.editing = Some((
+                sid,
+                v["profile_id"].as_str().unwrap_or_default().to_owned(),
+                v["version"].as_u64().unwrap_or_default(),
+            ));
+            return Ok(());
+        }
         let grant_id = self.grant_new_agent(ui)?;
         let Some(t) = ui.new_agent.trust.clone() else {
             bail!("check the program first");
@@ -1436,6 +1456,13 @@ impl WorkController {
     }
 
     fn add_new_agent(&mut self, ui: &mut AppState) -> Result<()> {
+        if let Some((sid, profile, version)) = &ui.new_agent.editing {
+            let opts = &ui.new_agent.options;
+            let params = json!({"session_id":sid,"profile_id":profile,"version":version,"model":opts.get("model"),"effort":opts.get("effort")});
+            self.call_rpc(ui, "set_session_model", params)?;
+            self.refresh_snapshot(ui);
+            return Ok(());
+        }
         let a = ui.new_agent.clone();
         let (Some(kind), Some(t), Some(git)) = (
             ui.agent_kinds.get(a.kind).cloned(),

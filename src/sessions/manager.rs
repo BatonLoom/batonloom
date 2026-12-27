@@ -1306,6 +1306,139 @@ impl SessionManager {
         })
     }
 
+    /// Read the exact profile pinned to the session, not the latest profile of this CLI.
+    pub(crate) fn session_settings(&self, sid: String) -> Result<Value, CoordError> {
+        let s = self.inner.service.run_db_read(move |db, _| {
+            store::get_managed_session(db, &sid)
+                .map_err(|e| CoordError::storage_unavailable(e.to_string()))?
+                .ok_or_else(|| CoordError::not_found("session not found"))
+        })?;
+        let adapter = s.adapter_id.as_deref().unwrap_or_default();
+        if !crate::adapters::info::supported(adapter)
+            || s.kind != "managed_process"
+            || s.status == "stopped"
+        {
+            return Err(CoordError::invalid_input(
+                "Choose an active Codex or Antigravity agent",
+            ));
+        }
+        let scope = PermissionScope::parse(
+            s.metadata["permission_scope"]
+                .as_str()
+                .unwrap_or("read_only"),
+        )?;
+        let info = self.agent_info(
+            adapter.to_owned(),
+            s.trust_grant_id.unwrap_or_default(),
+            PathBuf::from(s.working_dir.unwrap_or_default()),
+            scope,
+        )?;
+        Ok(
+            json!({"info":info,"options":s.metadata["options"],"profile_id":s.profile_id,"version":s.profile_version}),
+        )
+    }
+
+    /// Pin a private profile. Never mutate a sibling's profile, trust scope or worktree.
+    pub(crate) fn set_session_model(
+        &self,
+        sid: String,
+        expected: String,
+        version: u64,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Value, CoordError> {
+        self.inner.service.run_db_tx(move |db, now, abort| {
+            if abort {
+                return Err(CoordError::storage_unavailable("injected commit abort"));
+            }
+            let storage = |e: anyhow::Error| CoordError::storage_unavailable(e.to_string());
+            let mut s = store::get_managed_session(db, &sid)
+                .map_err(storage)?
+                .ok_or_else(|| CoordError::not_found("session not found"))?;
+            let adapter = s.adapter_id.as_deref().unwrap_or_default();
+            if !crate::adapters::info::supported(adapter) || s.kind != "managed_process" {
+                return Err(CoordError::invalid_input("unsupported session"));
+            }
+            if s.profile_id.as_deref() != Some(expected.as_str())
+                || s.profile_version != Some(version)
+            {
+                return Err(CoordError::invalid_input(
+                    "Settings changed. Reopen settings.",
+                ));
+            }
+            let pending: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_turns WHERE session_id=?1
+                AND state IN ('queued','prepared','may_have_been_sent'))",
+                    [&sid],
+                    |row| row.get(0),
+                )
+                .map_err(|e| CoordError::storage_unavailable(e.to_string()))?;
+            if matches!(s.status.as_str(), "stopped" | "running") || pending {
+                return Err(CoordError::invalid_input(
+                    "Choose an idle agent with no pending messages.",
+                ));
+            }
+            let old = store::get_profile(db, &expected, version)
+                .map_err(storage)?
+                .ok_or_else(|| CoordError::not_found("profile not found"))?;
+            let old = ProfileRecord::from_row(old)?;
+            let mut opts = old.options.clone();
+            for (key, value) in [("model", model), ("effort", effort)] {
+                opts.remove(key);
+                if let Some(v) = value {
+                    opts.insert(key.to_owned(), v);
+                }
+            }
+            if opts == old.options {
+                return Ok(json!({"changed":false}));
+            }
+            let next = profiles::create_profile_with_timeout(
+                db,
+                &gen_id("settings"),
+                adapter,
+                &old.label,
+                &opts,
+                old.turn_timeout_secs,
+                now.utc_ms,
+            )?;
+            if s.label
+                == format!(
+                    "{} ({})",
+                    old.label,
+                    s.requested_model.as_deref().unwrap_or("CLI default")
+                )
+            {
+                s.label = format!(
+                    "{} ({})",
+                    old.label,
+                    next.options
+                        .get("model")
+                        .map_or("CLI default", String::as_str)
+                );
+            }
+            s.metadata["options"] = json!(next.options);
+            db.conn()
+                .execute(
+                    "UPDATE managed_sessions SET profile_id=?1, profile_version=?2,
+                 requested_model=?3, confirmed_model=NULL, label=?4, json=?5,
+                 updated_at_utc_ms=?6 WHERE session_id=?7",
+                    rusqlite::params![
+                        next.profile_id,
+                        next.version,
+                        next.options.get("model"),
+                        s.label,
+                        s.metadata.to_string(),
+                        now.utc_ms,
+                        sid
+                    ],
+                )
+                .map_err(|e| CoordError::storage_unavailable(e.to_string()))?;
+            Ok(json!({"changed":true}))
+        })
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<ManagedSessionRecord>, CoordError> {
         self.inner.service.run_db_tx(|sqlite, _now, _abort| {
             store::list_managed_sessions(sqlite)

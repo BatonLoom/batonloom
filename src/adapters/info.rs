@@ -172,6 +172,17 @@ fn codex_info(models: Result<Output, String>, login: Result<Output, String>) -> 
     info
 }
 
+/// Only split a variant when both the ID and the CLI's display label agree.
+pub fn agy_variant(model: &AgentModel) -> Option<(&str, &str, &str)> {
+    let (base, level) = model.id.rsplit_once('-')?;
+    let (name, suffix) = model.name.strip_suffix(')')?.rsplit_once(" (")?;
+    (!base.is_empty()
+        && !name.is_empty()
+        && suffix.eq_ignore_ascii_case(level)
+        && matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max"))
+    .then_some((base, name, level))
+}
+
 fn antigravity_info(models: Result<Output, String>) -> AgentInfo {
     let mut info = AgentInfo::default();
     let out = match models {
@@ -250,6 +261,16 @@ mod tests {
         assert_eq!(info.signed_in, Some(true));
         assert_eq!(info.models[1].id, "new-low");
         assert_eq!(info.models[0].name, "New (High)");
+        assert_eq!(agy_variant(&info.models[0]), Some(("new", "New", "high")));
+        let m = antigravity_info(out(
+            "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\nfoo-low\tFoo\n",
+            "",
+        ));
+        assert_eq!(
+            agy_variant(&m.models[0]),
+            Some(("gemini-4-hydrogen", "Gemini Hydrogen", "xhigh"))
+        );
+        assert!(agy_variant(&m.models[1]).is_none());
         let info = antigravity_info(out("", "Please sign in first"));
         assert_eq!(info.signed_in, Some(false));
     }

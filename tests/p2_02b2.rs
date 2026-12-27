@@ -1637,6 +1637,141 @@ fn antigravity_denies_without_asking_when_the_profile_says_so() {
 }
 
 #[test]
+fn duplicate_cli_agents_use_independent_settings() {
+    let (f, _daemon, mut op) = setup("duplicate-agents");
+    let mut t = Live::new(&f.state, 110, 40);
+    for command in ["/new codex", "/new @codex"] {
+        let k =
+            t.ui.agent_kinds
+                .iter_mut()
+                .find(|k| k.adapter_id == "codex")
+                .unwrap();
+        k.program = Some(worker_exe().display().to_string());
+        k.missing = None;
+        t.enter(command);
+        t.fill(f.repo.to_str().unwrap());
+        t.click("Continue");
+        t.key(KeyCode::Enter);
+        t.click("Model");
+        t.click("Future One");
+        t.click("Add agent");
+        assert_eq!(t.ui.new_agent.error, "");
+    }
+    let names = batonloom::tui::chat::handles(&t.ui);
+    assert_eq!(names.len(), 2);
+    let id = |name: &str| names.iter().find(|(_, n)| n == name).unwrap().0.as_str();
+    let first = id("codex");
+    let second = id("codex-2");
+    assert_ne!(first, second);
+    let settings = |op: &mut OperatorClient, sid: &str| {
+        op.call("session_settings", json!({"session_id":sid}))
+            .unwrap()
+    };
+    let before = settings(&mut op, first);
+    assert_eq!(
+        before["profile_id"],
+        settings(&mut op, second)["profile_id"]
+    );
+    t.enter("/settings @codex-2");
+    t.click("Reasoning");
+    t.click("Save settings");
+    assert_eq!(t.ui.new_agent.error, "");
+    assert_eq!(settings(&mut op, first), before);
+    assert_eq!(settings(&mut op, second)["options"]["effort"], "tiny");
+    assert!(op.call("set_session_model",json!({"session_id":second,"profile_id":before["profile_id"],"version":1,"model":null,"effort":null})).is_err());
+    t.enter("/label @codex-2 Backend");
+    t.enter("/label @codex Planner");
+    t.screen.paste(&mut t.ui, "@codex ask @co");
+    let shown = t.text();
+    assert!(
+        shown.contains("Backend")
+            && shown.contains("Planner")
+            && shown.contains("future-1")
+            && shown.contains("tiny"),
+        "{shown}"
+    );
+    t.key(KeyCode::Esc);
+    assert_eq!(t.ui.drafts[&t.ui.selected_chat].text, "@codex ask ");
+    t.screen.paste(&mut t.ui, "@codex-");
+    t.key(KeyCode::Tab);
+    assert_eq!(
+        t.ui.drafts[&t.ui.selected_chat].text,
+        "@codex ask @codex-2 "
+    );
+    t.ui.drafts.clear();
+    t.screen.paste(&mut t.ui, "@codex ask @");
+    t.click("@codex-2");
+    assert_eq!(
+        t.ui.drafts[&t.ui.selected_chat].text,
+        "@codex ask @codex-2 "
+    );
+    t.enter("to review");
+    assert_eq!(t.ui.run_view.leader().unwrap().session_id, first);
+    assert_eq!(t.ui.run_view.members().count(), 2);
+}
+
+#[test]
+fn separate_antigravity_controls_and_cross_cli_routing() {
+    let (f, _daemon, mut op) = setup("agy-settings");
+    let (agy, _) = try_builtin_session(
+        &f,
+        &mut op,
+        "antigravity",
+        json!({"model":"g-new-high"}),
+        "read_only",
+    )
+    .unwrap();
+    let (codex, _) = codex_session(&f, &mut op, json!({}));
+    let mut t = Live::new(&f.state, 110, 40);
+    t.select(&codex);
+    t.enter("/settings @agy");
+    let shown = t.text();
+    assert!(shown.contains("Settings for @agy"), "{shown}");
+    t.click("Model");
+    let list = t.screen.live.join("\n");
+    assert!(
+        !list.contains("(High)") && !list.contains("(Low)"),
+        "{list}"
+    );
+    t.click("Gemini Hydrogen");
+    assert_eq!(t.ui.new_agent.options["model"], "g-other-high");
+    t.click("Reasoning");
+    t.click("low");
+    assert_eq!(t.ui.new_agent.options["model"], "g-other-low");
+    t.click("Model");
+    t.click("Gemini Helium");
+    t.click("Save settings");
+    let shown = t.text();
+    assert!(shown.contains("Saved settings for @agy"), "{shown}");
+    let settings = op
+        .call("session_settings", json!({"session_id":agy}))
+        .unwrap();
+    assert_eq!(settings["options"]["model"], "g-new-low");
+    assert!(settings["options"].get("effort").is_none());
+    assert_eq!(t.ui.selected_chat.as_str(), codex);
+    for (from, to, sid) in [("codex", "agy", &codex), ("agy", "codex", &agy)] {
+        t.enter(&format!(
+            "@{from} дай задачу для @{to} чтобы он сделал дело X"
+        ));
+        let shown = t.text();
+        assert!(shown.contains("Work on this together?"), "{shown}");
+        assert_eq!(t.ui.run_view.leader().unwrap().session_id, *sid);
+        t.key(KeyCode::Esc);
+        t.ui.drafts.clear();
+        assert_eq!(
+            op.call("list_turns", json!({"session_id":sid})).unwrap(),
+            json!([])
+        );
+    }
+    assert_eq!(t.enter("@codex ask @missing to review"), UiAction::None);
+    assert!(t.ui.drafts[&t.ui.selected_chat].text.contains("@missing"));
+    t.ui.drafts.clear();
+    t.ui.team_running = true;
+    assert_eq!(t.enter("@codex ask @agy to review"), UiAction::None);
+    assert!(t.ui.drafts[&t.ui.selected_chat].text.contains("@agy"));
+}
+
+#[test]
 fn new_codex_agent_offers_the_models_that_the_cli_reports() {
     let (f, _daemon, _op) = setup("codex-models");
     let program = f
@@ -1786,19 +1921,27 @@ fn one_message_takes_a_team_through_work_rework_and_review() {
 
     let mut t = Live::new(&f.state, 100, 40);
     t.select(&lead);
-    t.enter("ask team-cli-2 to write part.txt");
+    t.enter("  @team-cli дай задачу для @team-cli-2 написать part.txt");
     let shown = t.text();
     assert!(shown.contains("Work on this together?"), "{shown}");
     assert_eq!(turns(&mut op, &lead), 0, "nothing starts before the choice");
     t.key(KeyCode::Esc);
     assert_eq!(
         t.ui.drafts[&t.ui.selected_chat].text,
-        "ask team-cli-2 to write part.txt"
+        "дай задачу для @team-cli-2 написать part.txt"
     );
     t.key(KeyCode::Enter);
     t.key(KeyCode::Enter);
     t.wait_for("is planning");
 
+    let sent = op
+        .call("list_turns", json!({"session_id":lead}))
+        .unwrap()
+        .to_string();
+    assert!(
+        sent.contains(": team-cli-2") && sent.contains("Never spawn internal subagents"),
+        "{sent}"
+    );
     plan.hello();
     let team = plan.tool("team", json!({ "action": "list" }));
     let sessions = team["sessions"].as_array().unwrap();
@@ -1877,7 +2020,10 @@ fn one_message_takes_a_team_through_work_rework_and_review() {
     assert!(shown.contains("Files of team-cli-2:"), "{shown}");
     assert!(!t.ui.team_running);
     assert!(t.ui.session_meta.values().all(|m| m.team.is_none()));
-    assert!(shown.contains("plans the work: ask team-cli-2"), "{shown}");
+    assert!(
+        shown.contains("plans the work: дай задачу для @team-cli-2"),
+        "{shown}"
+    );
     assert!(shown.contains("works on the task"), "{shown}");
     assert!(!shown.contains("Use the BatonLoom MCP tool"), "{shown}");
     assert_eq!((turns(&mut op, &lead), turns(&mut op, &work)), (3, 2));

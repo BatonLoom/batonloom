@@ -27,6 +27,17 @@ impl SessionManager {
         leader_session_id: &str,
         start: bool,
     ) -> Result<Value, CoordError> {
+        self.start_team_run_named(goal, session_ids, leader_session_id, start, None)
+    }
+
+    pub(crate) fn start_team_run_named(
+        &self,
+        goal: &str,
+        session_ids: &[String],
+        leader_session_id: &str,
+        start: bool,
+        handles: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<Value, CoordError> {
         let goal = goal.trim();
         if goal.is_empty() || goal.len() > MAX_GOAL_BYTES {
             return Err(CoordError::invalid_input(format!(
@@ -46,7 +57,23 @@ impl SessionManager {
         let mut members: Vec<Member> = Vec::new();
         for id in session_ids {
             let session = self.team_capable_session(id)?;
-            let name = &session.label;
+            let name = if let Some(names) = &handles {
+                let alias = names
+                    .get(id)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 128
+                            && s.chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    })
+                    .ok_or_else(|| CoordError::invalid_input("missing or invalid team handle"))?;
+                if members.iter().any(|m| m.alias.eq_ignore_ascii_case(alias)) {
+                    return Err(CoordError::invalid_input("duplicate team handle"));
+                }
+                alias
+            } else {
+                &session.label
+            };
             if session.status == "stopped" {
                 return Err(conflict(format!("session '{name}' is stopped")));
             }
@@ -264,7 +291,10 @@ impl SessionManager {
 
 fn plan_prompt(goal: &str, leader_epoch: u64, workers: &str) -> String {
     format!(
-        "You lead a team in BatonLoom.\n\nGoal:\n{goal}\n\n\
+        "You lead a team in BatonLoom.\n\
+         @names in the goal refer to the BatonLoom workers below. Use their exact target IDs. \
+         Never spawn internal subagents, run nested CLIs or substitute another worker. \
+         If BatonLoom tools are unavailable, report the blocker and stop.\n\nGoal:\n{goal}\n\n\
          Workers (use the ID as `target`):\n{workers}\n\n\
          Use the BatonLoom MCP tool `dispatch` with `leader_epoch` {leader_epoch} and a new \
          `request_id` for every call:\n\

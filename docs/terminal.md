@@ -17,7 +17,8 @@ Type `/` to see the list, then choose with the arrows and Enter, or with the mou
 | Command | Action |
 |---|---|
 | `/new` | Add an agent: Codex, Antigravity, or your own CLI. Shows the program, its SHA-256, the folder, and the permission before you allow it |
-| `/agents` | Choose who gets your messages |
+| `/agents` | Choose a session by label, team role, model, reasoning level, and status |
+| `/label @codex-2 Backend` | Give a session a local nickname. Use `/label @codex-2` to edit it or clear the field to remove it |
 | `/sessions` | Open an earlier conversation, also of a removed agent |
 | `/team` | Give one goal to a leader and workers |
 | `/start` | Go on with a team that stopped |
@@ -31,7 +32,7 @@ Type `/` to see the list, then choose with the arrows and Enter, or with the mou
 | `/import` | Add your own CLI from a [manifest file](cli-adapters.md) |
 | `/remove` | Stop this agent for good |
 | `/retry` | Save messages again after a storage error (demo only) |
-| `/settings` | Appearance and mouse |
+| `/settings` | Appearance, mouse, and the selected agent’s model. Use `/settings @agy` to edit another idle agent without switching chats |
 | `/help` | Commands and keys |
 | `/shutdown` | Stop the background daemon |
 | `/quit`, `/exit` | Close the chat. The daemon and running turns continue |
@@ -40,13 +41,19 @@ Type `/` to see the list, then choose with the arrows and Enter, or with the mou
 
 ### Models and sign-in
 
-After you allow Codex or Antigravity in `/new`, BatonLoom asks that program for its models and shows them as a list. BatonLoom has no model list of its own, so a CLI update brings its new models without a BatonLoom update. For Codex, the reasoning levels also come from the chosen model. "Another model" accepts a typed name.
+After you allow Codex or Antigravity in `/new`, BatonLoom asks that program for its models and shows them as a list. BatonLoom has no model list of its own, so a CLI update brings its new models without a BatonLoom update. For Codex, the reasoning levels also come from the chosen model. For Antigravity, select a model family first, then choose Reasoning separately. BatonLoom maps the pair to the exact variant advertised by the CLI. Saving changes only that session. File permissions stay unchanged. "Another model" accepts a typed name.
 
 If the CLI is not signed in, `/new` shows its login command. Sign in there and choose "Check again". BatonLoom does not read or store the login. See [the commands it runs](cli-adapters.md#models-and-sign-in).
 
 `@name` at the start of a message chooses the agent. BatonLoom sends messages by the session ID. The name is a short label for that ID: it does not move to another agent while the chat is open, and a full session ID works after `@` too.
 
+Type `@` inside a message and choose a worker with the mouse or Tab. Esc removes the unfinished mention. A local label stays with the session and is never sent to the model. The team role appears only when assigned. Changing a label does not grant permissions or change who leads.
+
 ## Work together
+
+Use `/new @codex` to add another agent with the same CLI. Choose its folder and settings independently. The two agents have separate session IDs and may share an account and its limits.
+
+Try `@codex ask @codex-2 to review the parser` or `@agy ask @codex to write tests`. Confirm **Start together** to use BatonLoom's MCP tools. No `/team` command is needed. Explicit worker mentions take priority over plain names. If an explicit worker is missing or the team cannot start, the draft stays in the chat.
 
 Agents outside a team do not know about each other. If a message to one agent names another, for example `@codex give agy this task: ...`, the chat asks once whether they should work together. After "Start together":
 

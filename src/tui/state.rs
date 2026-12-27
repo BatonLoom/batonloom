@@ -124,6 +124,7 @@ impl DiffViewState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionDisplayMeta {
     pub requested_model: Option<String>,
+    pub effort: Option<String>,
     pub confirmed_model: Option<String>,
     pub is_attached: bool,
     pub last_usage_summary: Option<String>,
@@ -169,6 +170,8 @@ pub struct AgentKind {
 /// Choices for a new agent and the answers of the daemon about them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewAgent {
+    /// Session ID and expected profile for an in-place model change.
+    pub editing: Option<(String, String, u64)>,
     /// Index in `agent_kinds`.
     pub kind: usize,
     pub folder: String,

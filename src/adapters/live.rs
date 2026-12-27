@@ -1393,6 +1393,31 @@ mod tests {
     }
 
     #[test]
+    fn acp_variant_uses_the_exact_id_or_a_supported_pair() {
+        let mut acp = Acp::default();
+        acp.options
+            .insert("model".into(), "gemini-helium-xhigh".into());
+        acp.plan_settings(
+            &json!({"configOptions":[{"id":"model","options":[{"value":"gemini-helium-xhigh"}]}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            acp.settings.pop_front().unwrap(),
+            ("model", "gemini-helium-xhigh".into())
+        );
+        assert!(acp.settings.is_empty());
+        acp.plan_settings(&json!({"configOptions":[{"id":"model","options":[{"value":"gemini-helium"}]},{"id":"thought_level","options":[{"value":"xhigh"}]}]})).unwrap();
+        assert_eq!(
+            acp.settings.pop_front().unwrap(),
+            ("model", "gemini-helium".into())
+        );
+        assert_eq!(
+            acp.settings.pop_front().unwrap(),
+            ("thought_level", "xhigh".into())
+        );
+    }
+
+    #[test]
     fn acp_allows_only_its_own_team_tool_without_asking() {
         let mut acp = Acp {
             session_id: "s".into(),

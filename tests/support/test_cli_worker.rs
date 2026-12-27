@@ -262,6 +262,10 @@ fn fake_acp(args: &[String]) {
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args == ["models"] {
+        println!("g-new-high\tGemini Helium (High)\ng-new-low\tGemini Helium (Low)\ng-other-low\tGemini Hydrogen (Low)\ng-other-high\tGemini Hydrogen (High)");
+        return;
+    }
     if raw_args.iter().any(|a| a == "app-server") {
         fake_app_server(&raw_args);
         return;

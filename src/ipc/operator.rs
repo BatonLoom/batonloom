@@ -580,6 +580,27 @@ fn dispatch_operator_op(
             )?;
             serde_json::to_value(rec).map_err(|e| CoordError::storage_unavailable(e.to_string()))
         }
+        "session_settings" => shared
+            .sessions
+            .session_settings(req_str(frame, "session_id")?.to_owned()),
+        "set_session_model" => {
+            let option = |k: &str| match frame.get(k) {
+                Some(Value::Null) => Ok(None),
+                Some(Value::String(v)) if !v.trim().is_empty() => Ok(Some(v.clone())),
+                _ => Err(CoordError::invalid_input(format!(
+                    "expected string or null for {k}"
+                ))),
+            };
+            shared.sessions.set_session_model(
+                req_str(frame, "session_id")?.to_owned(),
+                req_str(frame, "profile_id")?.to_owned(),
+                frame["version"]
+                    .as_u64()
+                    .ok_or_else(|| CoordError::invalid_input("missing version"))?,
+                option("model")?,
+                option("effort")?,
+            )
+        }
         "agent_info" => {
             let scope = PermissionScope::parse(
                 frame
@@ -952,11 +973,17 @@ fn dispatch_operator_op(
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            shared.sessions.start_team_run(
+            let handles = frame
+                .get("handles")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|_| CoordError::invalid_input("invalid team handles"))?;
+            shared.sessions.start_team_run_named(
                 req_str(frame, "goal")?,
                 &sessions,
                 req_str(frame, "leader_session_id")?,
                 frame.get("start").and_then(Value::as_bool).unwrap_or(false),
+                handles,
             )
         }
         "start_team_work" => shared
@@ -1203,6 +1230,7 @@ impl OperatorClient {
             | "diff_worktree"
             | "inspect_trust_target"
             | "grant_trust"
+            | "session_settings"
             | "agent_info"
             | "preview_plan" => 120,
             _ => 10,

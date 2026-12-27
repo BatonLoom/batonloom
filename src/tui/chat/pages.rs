@@ -21,6 +21,7 @@ pub(super) enum Page {
     FirstLook,
     Look,
     Settings,
+    Label,
     Agents,
     Sessions,
     Remove,
@@ -37,6 +38,7 @@ pub(super) enum Page {
     NewProgram,
     NewOptions,
     NewModelList,
+    NewEffort,
     NewModel,
     NewTrust,
 }
@@ -45,12 +47,16 @@ impl Page {
     pub fn has_text(self) -> bool {
         matches!(
             self,
-            Self::Goal | Self::NewFolder | Self::NewProgram | Self::NewModel
+            Self::Label | Self::Goal | Self::NewFolder | Self::NewProgram | Self::NewModel
         )
     }
 
     pub fn text_title(self) -> (&'static str, &'static str) {
         match self {
+            Self::Label => (
+                "Local agent label (up to 32 characters)",
+                "enter save, empty clears, esc cancel",
+            ),
             Self::Goal => ("Goal for the team", "enter next, esc cancel"),
             Self::NewFolder => ("Project folder", "enter next, esc cancel"),
             Self::NewProgram => ("Path of the program", "enter next, esc cancel"),
@@ -71,6 +77,7 @@ pub(super) enum Pick {
     Look(Look),
     Go(Page),
     Mouse,
+    EditModel,
     Decide(char),
     HandoffTo(usize),
     Unverified(&'static str),
@@ -184,10 +191,17 @@ impl Chat {
             }
             Page::Chat => {
                 let text = &ui.drafts.get(&ui.selected_chat)?.text;
-                if text.contains(char::is_whitespace) {
+                if let Some(name) = super::inline_mention(ui) {
+                    let name = name.to_lowercase();
+                    items = self.agents(ui);
+                    items.retain(|i| i.label[1..].starts_with(&name));
+                    if items.is_empty() || (items.len() == 1 && items[0].label[1..] == name) {
+                        return None;
+                    }
+                    foot = "tab insert agent, esc remove mention";
+                } else if text.contains(char::is_whitespace) {
                     return None;
-                }
-                if text.starts_with('/') {
+                } else if text.starts_with('/') {
                     items.extend(
                         COMMANDS
                             .iter()
@@ -203,7 +217,9 @@ impl Chat {
                 if items.is_empty() {
                     return None;
                 }
-                foot = "enter choose, tab complete, esc close";
+                if super::inline_mention(ui).is_none() {
+                    foot = "enter choose, tab complete, esc close";
+                }
             }
             Page::FirstLook | Page::Look => {
                 title.push(head("How should BatonLoom look?"));
@@ -218,6 +234,35 @@ impl Chat {
             }
             Page::Settings => {
                 title.push(head("Settings"));
+                if ui.work_mode
+                    && ui
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == ui.selected_chat && !stopped(ui, &s.id))
+                {
+                    items.push(item(
+                        format!("Label for @{}", handle(ui, &ui.selected_chat)),
+                        self.settings
+                            .labels
+                            .get(ui.selected_chat.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| "local only".into()),
+                        Pick::Command("/label"),
+                    ));
+                }
+                if ui.work_mode
+                    && ui.sessions.iter().any(|s| {
+                        s.id == ui.selected_chat
+                            && info::supported(&s.client_kind)
+                            && !stopped(ui, &s.id)
+                    })
+                {
+                    items.push(item(
+                        format!("Model for @{}", handle(ui, &ui.selected_chat)),
+                        "Change this agent only",
+                        Pick::EditModel,
+                    ));
+                }
                 items.push(item("Appearance", p.look.label(), Pick::Go(Page::Look)));
                 items.push(item(
                     "Mouse",
@@ -233,8 +278,12 @@ impl Chat {
             Page::Agents => {
                 title.push(head("Agents"));
                 items = self.agents(ui);
-                if items.is_empty() {
-                    items.push(item("Add an agent", "", Pick::Command("/new")));
+                if ui.work_mode || items.is_empty() {
+                    items.push(item(
+                        "Add an agent",
+                        "Reuse a CLI or choose another",
+                        Pick::Command("/new"),
+                    ));
                 }
             }
             Page::Remove => {
@@ -293,7 +342,13 @@ impl Chat {
                         Part::Out => "not in the team",
                     };
                     let who = handle(ui, &SessionId::new(r.session_id.as_str()));
-                    items.push(item(who, part, Pick::Member(n)));
+                    let mut details = vec![part.to_owned()];
+                    details.extend(self.agent_details(
+                        ui,
+                        &SessionId::new(r.session_id.as_str()),
+                        false,
+                    ));
+                    items.push(item(who, details.join(p.dot()), Pick::Member(n)));
                 }
                 let leader = ui.run_view.leader().map_or_else(
                     || "the leader".to_owned(),
@@ -391,6 +446,9 @@ impl Chat {
             }
             Page::NewKind => {
                 title.push(head("Which agent do you want to add?"));
+                title.push(note(
+                    "Reuse any CLI for a separate agent, chat and working copy.".into(),
+                ));
                 for (n, k) in ui.agent_kinds.iter().enumerate() {
                     let hint = match (&k.missing, &k.program) {
                         (Some(why), _) => format!("not available: {why}"),
@@ -408,8 +466,15 @@ impl Chat {
             Page::NewOptions => {
                 let a = &ui.new_agent;
                 let kind = ui.agent_kinds.get(a.kind)?;
-                title.push(head(&format!("New agent: {}", kind.label)));
-                title.push(note(a.folder.clone()));
+                if let Some((sid, _, _)) = &a.editing {
+                    title.push(head(&format!(
+                        "Settings for @{}",
+                        handle(ui, &SessionId::new(sid.as_str()))
+                    )));
+                } else {
+                    title.push(head(&format!("New agent: {}", kind.label)));
+                    title.push(note(a.folder.clone()));
+                }
                 let asks = info::supported(&kind.adapter_id);
                 if let Some(info) = &a.info {
                     match info.signed_in {
@@ -435,7 +500,21 @@ impl Chat {
                             p.warn(),
                         ));
                     }
-                    items.push(item("Add agent", "", Pick::Trust));
+                    items.push(item(
+                        if a.editing.is_some() {
+                            "Save settings"
+                        } else {
+                            "Add agent"
+                        },
+                        "",
+                        Pick::Trust,
+                    ));
+                    if kind.adapter_id == crate::adapters::ANTIGRAVITY_ADAPTER_ID {
+                        title.push(note(
+                            "Select a model to see the reasoning levels offered by the CLI."
+                                .to_owned(),
+                        ));
+                    }
                 } else {
                     items.push(item("Continue", "", Pick::Inspect));
                     items.push(item(
@@ -453,11 +532,27 @@ impl Chat {
                     }
                 }
                 for o in &kind.options {
+                    if a.editing.is_some() && !matches!(o.id.as_str(), "model" | "effort") {
+                        continue;
+                    }
+                    if o.id == "effort"
+                        && kind.adapter_id == crate::adapters::ANTIGRAVITY_ADAPTER_ID
+                    {
+                        continue;
+                    }
                     // The Codex sandbox follows the choice about files.
                     if o.id == "sandbox" && kind.adapter_id == crate::adapters::CODEX_ADAPTER_ID {
                         continue;
                     }
                     if o.choices.is_empty() && o.id != "model" {
+                        continue;
+                    }
+                    if kind.adapter_id == crate::adapters::ANTIGRAVITY_ADAPTER_ID
+                        && o.id == "model"
+                        && let Some((_, label, level)) = variant_choice(a)
+                    {
+                        items.push(item("Model", label, Pick::Go(Page::NewModelList)));
+                        items.push(item("Reasoning", level, Pick::Go(Page::NewEffort)));
                         continue;
                     }
                     let value = a.options.get(&o.id).map_or(CLI_DEFAULT, String::as_str);
@@ -473,6 +568,34 @@ impl Chat {
                 }
                 foot = "enter change or continue, esc cancel";
             }
+            Page::NewEffort => {
+                let a = &ui.new_agent;
+                let (base, label, current) = variant_choice(a)?;
+                title.push(head(&format!("Reasoning for {label}")));
+                let mut levels: Vec<_> = a
+                    .info
+                    .as_ref()?
+                    .models
+                    .iter()
+                    .filter_map(|m| {
+                        let (family, _, level) = info::agy_variant(m)?;
+                        (family == base).then_some((level, &m.id))
+                    })
+                    .collect();
+                levels.sort_by_key(|(level, _)| {
+                    ["none", "low", "medium", "high", "xhigh", "max"]
+                        .iter()
+                        .position(|v| v == level)
+                });
+                for (level, id) in levels {
+                    items.push(item(
+                        level,
+                        if current == level { "selected" } else { "" },
+                        Pick::Model(Some(id.clone())),
+                    ));
+                }
+                foot = "enter choose, esc back";
+            }
             Page::NewModelList => {
                 let a = &ui.new_agent;
                 let now = a.options.get("model");
@@ -480,7 +603,37 @@ impl Chat {
                 title.push(note("This list comes from the CLI itself.".to_owned()));
                 let mark = |on: bool| if on { "selected" } else { "" };
                 items.push(item(CLI_DEFAULT, mark(now.is_none()), Pick::Model(None)));
-                for m in a.info.iter().flat_map(|i| &i.models) {
+                let mut seen = std::collections::BTreeSet::new();
+                let models = a.info.iter().flat_map(|i| &i.models);
+                for m in models.clone() {
+                    if ui.agent_kinds[a.kind].adapter_id == crate::adapters::ANTIGRAVITY_ADAPTER_ID
+                        && let Some((base, name, _)) = info::agy_variant(m)
+                    {
+                        if !seen.insert(base) {
+                            continue;
+                        }
+                        let selected = models.clone().find(|v| {
+                            now == Some(&v.id)
+                                && info::agy_variant(v).is_some_and(|(b, _, _)| b == base)
+                        });
+                        let same_level = variant_choice(a).and_then(|(_, _, level)| {
+                            models.clone().find(|v| {
+                                info::agy_variant(v)
+                                    .is_some_and(|(b, _, l)| b == base && l == level)
+                            })
+                        });
+                        let choice = selected.or(same_level).unwrap_or(m);
+                        items.push(item(
+                            name,
+                            if selected.is_some() {
+                                format!("{base} (selected)")
+                            } else {
+                                base.to_owned()
+                            },
+                            Pick::Model(Some(choice.id.clone())),
+                        ));
+                        continue;
+                    }
                     let hint = if now == Some(&m.id) {
                         format!("{} (selected)", m.id)
                     } else {
@@ -570,10 +723,40 @@ impl Chat {
                 if stopped(ui, &id) {
                     parts.push("removed, read only".to_owned());
                 }
+                parts.extend(self.agent_details(ui, &id, true));
                 parts.push(draw::shorten(&topic, 60));
                 item(name, parts.join(self.paint.dot()), Pick::Session(id))
             })
             .collect()
+    }
+
+    /// Presentation only. Labels never become routing keys or part of a model prompt.
+    pub(super) fn agent_details(
+        &self,
+        ui: &AppState,
+        id: &SessionId,
+        show_role: bool,
+    ) -> Vec<String> {
+        let mut parts = Vec::new();
+        if let Some(label) = self.settings.labels.get(id.as_str()) {
+            parts.push(label.clone());
+        }
+        if let Some(m) = ui.session_meta.get(id) {
+            if show_role && let Some(team) = &m.team {
+                parts.push(team.role.clone());
+            }
+            if let Some(model) = m
+                .confirmed_model
+                .as_deref()
+                .or(m.requested_model.as_deref())
+            {
+                parts.push(draw::shorten(model, 36));
+            }
+            if let Some(effort) = &m.effort {
+                parts.push(effort.clone());
+            }
+        }
+        parts
     }
 
     fn agents(&self, ui: &AppState) -> Vec<Item> {
@@ -583,7 +766,7 @@ impl Chat {
             .map(|(id, name)| {
                 let info = ui.sessions.iter().find(|s| s.id == id);
                 let meta = ui.session_meta.get(&id);
-                let mut parts = Vec::new();
+                let mut parts = self.agent_details(ui, &id, true);
                 if id == ui.selected_chat {
                     parts.push("current".to_owned());
                 }
@@ -598,8 +781,11 @@ impl Chat {
                 if meta.is_some_and(|m| m.is_attached) {
                     parts.push("runs outside BatonLoom".to_owned());
                 }
-                if let Some(t) = meta.and_then(|m| m.team.as_ref()) {
-                    parts.push(t.role.clone());
+                if let Some(task) = meta
+                    .and_then(|m| m.team.as_ref())
+                    .and_then(|t| t.task.as_deref())
+                {
+                    parts.push(draw::shorten(task, 36));
                 }
                 if let Some(d) = meta.and_then(|m| m.project_dir.clone()) {
                     parts.push(d);
@@ -633,7 +819,7 @@ impl Chat {
                     ui.run_view.goal = self.text.take();
                 }
             }
-            Page::NewModel | Page::NewModelList => {
+            Page::NewModel | Page::NewModelList | Page::NewEffort => {
                 self.open(Page::NewOptions);
                 return;
             }
@@ -660,6 +846,11 @@ impl Chat {
                 }
                 drop_unknown_effort(ui);
                 self.open(Page::NewOptions);
+            }
+            Page::Label => {
+                if let Some(id) = self.label_target.clone() {
+                    self.save_label(&id, &text);
+                }
             }
             _ if text.is_empty() => self.note = "Type something first.".to_owned(),
             Page::Goal => {
@@ -689,6 +880,25 @@ impl Chat {
         UiAction::None
     }
 
+    pub(super) fn choose_cli(&mut self, ui: &mut AppState, n: usize) {
+        let kind = &ui.agent_kinds[n];
+        if let Some(why) = &kind.missing {
+            self.note = why.clone();
+            return;
+        }
+        ui.new_agent = NewAgent {
+            kind: n,
+            program: kind.program.clone().unwrap_or_default(),
+            edit: true,
+            ..NewAgent::default()
+        };
+        self.text = DraftBuffer::default();
+        if let Ok(dir) = std::env::current_dir() {
+            self.text.push_str(&dir.display().to_string());
+        }
+        self.open(Page::NewFolder);
+    }
+
     pub(super) fn activate(&mut self, ui: &mut AppState) -> UiAction {
         let Some(mut menu) = self.menu(ui) else {
             return UiAction::None;
@@ -705,6 +915,10 @@ impl Chat {
                 return self.command(ui, name, "");
             }
             Pick::Agent(id) => {
+                if self.page == Page::Chat && super::inline_mention(ui).is_some() {
+                    self.complete(ui);
+                    return UiAction::None;
+                }
                 draft(ui).take();
                 select(ui, &id);
                 self.open(Page::Chat);
@@ -734,6 +948,7 @@ impl Chat {
                     self.selected = at.unwrap_or(0);
                 }
             }
+            Pick::EditModel => return self.edit_model(ui, &ui.selected_chat.clone()),
             Pick::Mouse => {
                 self.settings.mouse_always = !self.settings.mouse_always;
                 self.save_settings();
@@ -786,24 +1001,7 @@ impl Chat {
                 self.wait = Wait::Hint;
                 return UiAction::IssueAttachInvite { participant: n };
             }
-            Pick::Kind(n) => {
-                let kind = &ui.agent_kinds[n];
-                if let Some(why) = &kind.missing {
-                    self.note = why.clone();
-                    return UiAction::None;
-                }
-                ui.new_agent = NewAgent {
-                    kind: n,
-                    program: kind.program.clone().unwrap_or_default(),
-                    edit: true,
-                    ..NewAgent::default()
-                };
-                self.text = DraftBuffer::default();
-                if let Ok(dir) = std::env::current_dir() {
-                    self.text.push_str(&dir.display().to_string());
-                }
-                self.open(Page::NewFolder);
-            }
+            Pick::Kind(n) => self.choose_cli(ui, n),
             Pick::Access => ui.new_agent.edit = !ui.new_agent.edit,
             Pick::Model(id) => {
                 match id {
@@ -861,6 +1059,14 @@ impl Chat {
     }
 }
 
+/// Keep the exact CLI ID in the profile, even when presenting two separate controls.
+fn variant_choice(a: &NewAgent) -> Option<(&str, &str, &str)> {
+    let models = &a.info.as_ref()?.models;
+    let id = a.options.get("model")?;
+    let current = models.iter().find(|m| &m.id == id)?;
+    info::agy_variant(current)
+}
+
 /// Reasoning levels that the CLI reported for the chosen model. While the CLI chooses the
 /// model itself, only levels that every listed model has are offered.
 fn model_efforts(ui: &AppState) -> Option<Vec<String>> {
@@ -876,6 +1082,14 @@ fn model_efforts(ui: &AppState) -> Option<Vec<String>> {
 }
 
 fn drop_unknown_effort(ui: &mut AppState) {
+    if ui
+        .agent_kinds
+        .get(ui.new_agent.kind)
+        .is_some_and(|k| k.adapter_id == crate::adapters::ANTIGRAVITY_ADAPTER_ID)
+    {
+        ui.new_agent.options.remove("effort");
+        return;
+    }
     let levels = model_efforts(ui);
     let a = &mut ui.new_agent;
     if levels.is_some_and(|l| a.options.get("effort").is_some_and(|e| !l.contains(e))) {
